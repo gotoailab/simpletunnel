@@ -10,6 +10,7 @@ A simple and easy-to-use tunnel tool implemented in Go. It allows you to expose 
 - 💓 **Heartbeat** - Keep connection alive
 - 📦 **Zero Dependencies** - Single binary deployment
 - 🔐 **WSS Support** - Secure WebSocket (WSS) for HTTPS/Nginx deployment
+- 🔌 **Multi-Port Mapping** - Map multiple local ports with one client
 
 ## Architecture
 
@@ -65,6 +66,25 @@ Or use command line arguments:
 ### Client Deployment
 
 1. Create configuration file `config/client.yaml`:
+
+**Option A: Multi-Port Mapping (Recommended)**
+
+```yaml
+server_addr: "your-server.com"
+ws_port: 8080
+token: "your-secret-token-here"
+
+# Map multiple local ports
+port_mappings:
+  - local_port: 3000
+    remote_port: 8000
+  - local_port: 3001
+    remote_port: 8001
+  - local_port: 8080
+    remote_port: 8080
+```
+
+**Option B: Single Port Mapping (Compatible Mode)**
 
 ```yaml
 server_addr: "your-server.com"
@@ -202,11 +222,33 @@ Options:
         Remote port (overrides config file)
 ```
 
+## Multi-Port Mapping
+
+SimpleTunnel supports mapping multiple local ports with a single client instance:
+
+```yaml
+port_mappings:
+  - local_port: 3000   # Web App 1
+    remote_port: 8000
+  - local_port: 3001   # Web App 2
+    remote_port: 8001
+  - local_port: 4000   # API Service
+    remote_port: 8002
+```
+
+This allows you to:
+- Map multiple services with one client
+- Reduce resource usage
+- Simplify management
+
+📖 **Full Guide**: See [Multi-Port Mapping Guide](docs/MULTI_PORT.md) for detailed usage.
+
 ## Documentation
 
 - 📘 [Quick Start Guide](QUICKSTART.md) - Get started in 10 minutes
 - 🏗️ [Architecture Design](docs/ARCHITECTURE.md) - Technical architecture
 - 🔧 [Nginx Setup Guide](docs/NGINX_SETUP.md) - Nginx reverse proxy setup
+- 🔌 [Multi-Port Mapping](docs/MULTI_PORT.md) - Map multiple ports guide
 - 🚀 [Deployment Examples](docs/DEPLOYMENT_EXAMPLES.md) - Various deployment scenarios
 - 🤝 [Contributing Guide](CONTRIBUTING.md) - How to contribute
 

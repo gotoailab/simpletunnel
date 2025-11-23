@@ -1,4 +1,4 @@
-# SimpleTunnel 客户端配置示例
+# SimpleTunnel 客户端配置示例（新版本 - 支持多端口映射）
 
 # 服务器地址（公网服务器 IP 或域名）
 server_addr: "example.com"
@@ -9,9 +9,16 @@ ws_port: 8080
 # 认证 Token（与服务端保持一致）
 token: "your-secret-token-here"
 
-# 本地服务端口（要映射的本地端口）
-local_port: 3000
+# 端口映射配置（可以配置多个）
+port_mappings:
+  - local_port: 3000   # 本地服务端口 1
+    remote_port: 8000  # 对应的远程端口 1
+  - local_port: 3001   # 本地服务端口 2
+    remote_port: 8001  # 对应的远程端口 2
+  - local_port: 8080   # 本地服务端口 3
+    remote_port: 8080  # 对应的远程端口 3
 
-# 远程端口（外网访问的端口）
-remote_port: 8000
+# 兼容旧版本：单端口映射（如果只有一个端口可以这样配置）
+# local_port: 3000
+# remote_port: 8000
 

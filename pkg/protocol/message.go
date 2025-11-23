@@ -22,16 +22,24 @@ const (
 	MsgTypeClose MessageType = "close"
 )
 
+// PortMapping 端口映射配置
+type PortMapping struct {
+	LocalPort  int `json:"local_port" yaml:"local_port"`
+	RemotePort int `json:"remote_port" yaml:"remote_port"`
+}
+
 // Message WebSocket 消息格式
 type Message struct {
-	Type      MessageType `json:"type"`
-	ConnID    string      `json:"conn_id,omitempty"`
-	Data      []byte      `json:"data,omitempty"`
-	Success   bool        `json:"success,omitempty"`
-	ErrorMsg  string      `json:"error_msg,omitempty"`
-	LocalPort int         `json:"local_port,omitempty"`
-	RemotePort int        `json:"remote_port,omitempty"`
-	Token     string      `json:"token,omitempty"`
+	Type         MessageType   `json:"type"`
+	ConnID       string        `json:"conn_id,omitempty"`
+	Data         []byte        `json:"data,omitempty"`
+	Success      bool          `json:"success,omitempty"`
+	ErrorMsg     string        `json:"error_msg,omitempty"`
+	LocalPort    int           `json:"local_port,omitempty"`    // 兼容旧版本
+	RemotePort   int           `json:"remote_port,omitempty"`   // 兼容旧版本
+	PortMappings []PortMapping `json:"port_mappings,omitempty"` // 多端口映射
+	Token        string        `json:"token,omitempty"`
+	TargetPort   int           `json:"target_port,omitempty"` // 标识数据属于哪个映射
 }
 
 // Encode 编码消息为 JSON

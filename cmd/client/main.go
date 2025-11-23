@@ -21,17 +21,19 @@ import (
 
 // ClientConfig 客户端配置
 type ClientConfig struct {
-	ServerAddr string `yaml:"server_addr"`
-	WSPort     int    `yaml:"ws_port"`
-	Token      string `yaml:"token"`
-	LocalPort  int    `yaml:"local_port"`
-	RemotePort int    `yaml:"remote_port"`
+	ServerAddr   string                  `yaml:"server_addr"`
+	WSPort       int                     `yaml:"ws_port"`
+	Token        string                  `yaml:"token"`
+	LocalPort    int                     `yaml:"local_port,omitempty"`    // 兼容旧版本
+	RemotePort   int                     `yaml:"remote_port,omitempty"`   // 兼容旧版本
+	PortMappings []protocol.PortMapping  `yaml:"port_mappings,omitempty"` // 新版本多端口映射
 }
 
 var (
 	config        ClientConfig
 	wsConn        *websocket.Conn
 	wsConnMu      sync.RWMutex
+	wsWriteMu     sync.Mutex // WebSocket 写入锁，防止并发写入
 	localConns    = make(map[string]net.Conn)
 	localConnsMu  sync.RWMutex
 	reconnecting  = false
@@ -43,14 +45,13 @@ func main() {
 	serverAddr := flag.String("server", "", "服务器地址（覆盖配置文件）")
 	wsPort := flag.Int("ws-port", 0, "WebSocket 端口（覆盖配置文件）")
 	token := flag.String("token", "", "认证 Token（覆盖配置文件）")
-	localPort := flag.Int("local-port", 0, "本地端口（覆盖配置文件）")
-	remotePort := flag.Int("remote-port", 0, "远程端口（覆盖配置文件）")
+	localPort := flag.Int("local-port", 0, "本地端口（覆盖配置文件，兼容模式）")
+	remotePort := flag.Int("remote-port", 0, "远程端口（覆盖配置文件，兼容模式）")
 	flag.Parse()
 
 	// 读取配置文件
 	if err := loadConfig(*configFile); err != nil {
 		log.Printf("警告：无法读取配置文件 %s: %v", *configFile, err)
-		// 如果没有配置文件，必须通过命令行参数提供
 		config = ClientConfig{}
 	}
 
@@ -81,19 +82,30 @@ func main() {
 	if config.Token == "" {
 		log.Fatal("错误：必须指定认证 Token（--token 或配置文件）")
 	}
-	if config.LocalPort == 0 {
-		log.Fatal("错误：必须指定本地端口（--local-port 或配置文件）")
-	}
-	if config.RemotePort == 0 {
-		log.Fatal("错误：必须指定远程端口（--remote-port 或配置文件）")
+
+	// 处理端口映射配置
+	var mappings []protocol.PortMapping
+	if len(config.PortMappings) > 0 {
+		// 使用新格式的多端口映射
+		mappings = config.PortMappings
+	} else if config.LocalPort != 0 && config.RemotePort != 0 {
+		// 兼容旧格式
+		mappings = []protocol.PortMapping{
+			{LocalPort: config.LocalPort, RemotePort: config.RemotePort},
+		}
+	} else {
+		log.Fatal("错误：必须指定端口映射（port_mappings 或 local_port/remote_port）")
 	}
 
 	log.Printf("客户端启动中...")
 	log.Printf("服务器地址: %s:%d", config.ServerAddr, config.WSPort)
-	log.Printf("本地端口: %d -> 远程端口: %d", config.LocalPort, config.RemotePort)
+	log.Printf("端口映射配置:")
+	for _, m := range mappings {
+		log.Printf("  本地端口 %d -> 远程端口 %d", m.LocalPort, m.RemotePort)
+	}
 
 	// 连接到服务器
-	if err := connectToServer(); err != nil {
+	if err := connectToServer(mappings); err != nil {
 		log.Fatal("连接服务器失败:", err)
 	}
 
@@ -121,7 +133,7 @@ func loadConfig(filename string) error {
 	return yaml.Unmarshal(data, &config)
 }
 
-func connectToServer() error {
+func connectToServer(mappings []protocol.PortMapping) error {
 	// 根据端口自动选择协议（443 使用 wss，其他使用 ws）
 	scheme := "ws"
 	if config.WSPort == 443 {
@@ -138,10 +150,9 @@ func connectToServer() error {
 
 	// 发送认证消息
 	authMsg := &protocol.Message{
-		Type:       protocol.MsgTypeAuth,
-		Token:      config.Token,
-		LocalPort:  config.LocalPort,
-		RemotePort: config.RemotePort,
+		Type:         protocol.MsgTypeAuth,
+		Token:        config.Token,
+		PortMappings: mappings,
 	}
 
 	data, err := authMsg.Encode()
@@ -240,14 +251,22 @@ func handleDataFromServer(msg *protocol.Message) {
 
 	// 如果连接不存在，创建新连接到本地服务
 	if !exists {
-		addr := fmt.Sprintf("127.0.0.1:%d", config.LocalPort)
+		// 使用 TargetPort 确定要连接的本地端口
+		localPort := msg.TargetPort
+		if localPort == 0 {
+			log.Printf("消息中缺少目标端口信息 [%s]", msg.ConnID)
+			return
+		}
+
+		addr := fmt.Sprintf("127.0.0.1:%d", localPort)
 		conn, err := net.Dial("tcp", addr)
 		if err != nil {
-			log.Printf("连接本地服务失败 [%s]: %v", msg.ConnID, err)
+			log.Printf("连接本地服务失败 [%s] %s: %v", msg.ConnID, addr, err)
 			// 通知服务器关闭连接
 			sendToServer(&protocol.Message{
-				Type:   protocol.MsgTypeClose,
-				ConnID: msg.ConnID,
+				Type:       protocol.MsgTypeClose,
+				ConnID:     msg.ConnID,
+				TargetPort: localPort,
 			})
 			return
 		}
@@ -259,7 +278,7 @@ func handleDataFromServer(msg *protocol.Message) {
 		localConnsMu.Unlock()
 
 		// 启动读取本地服务响应的协程
-		go readFromLocalService(msg.ConnID, conn)
+		go readFromLocalService(msg.ConnID, conn, localPort)
 
 		localConn = conn
 	}
@@ -278,18 +297,27 @@ func handleDataFromServer(msg *protocol.Message) {
 	}
 }
 
-func readFromLocalService(connID string, localConn net.Conn) {
+func readFromLocalService(connID string, localConn net.Conn, localPort int) {
+	var totalBytes int64
+	
 	defer func() {
 		localConnsMu.Lock()
 		delete(localConns, connID)
 		localConnsMu.Unlock()
 		localConn.Close()
-		log.Printf("本地连接关闭 [%s]", connID)
+		
+		// 显示传输统计
+		if totalBytes > 0 {
+			log.Printf("本地连接关闭 [%s], 已发送 %d 字节", connID, totalBytes)
+		} else {
+			log.Printf("本地连接关闭 [%s]", connID)
+		}
 		
 		// 通知服务器关闭连接
 		sendToServer(&protocol.Message{
-			Type:   protocol.MsgTypeClose,
-			ConnID: connID,
+			Type:       protocol.MsgTypeClose,
+			ConnID:     connID,
+			TargetPort: localPort,
 		})
 	}()
 
@@ -303,11 +331,14 @@ func readFromLocalService(connID string, localConn net.Conn) {
 			break
 		}
 
+		totalBytes += int64(n)
+
 		// 转发给服务器
 		msg := &protocol.Message{
-			Type:   protocol.MsgTypeData,
-			ConnID: connID,
-			Data:   buffer[:n],
+			Type:       protocol.MsgTypeData,
+			ConnID:     connID,
+			Data:       buffer[:n],
+			TargetPort: localPort,
 		}
 
 		if err := sendToServer(msg); err != nil {
@@ -319,9 +350,10 @@ func readFromLocalService(connID string, localConn net.Conn) {
 
 func sendToServer(msg *protocol.Message) error {
 	wsConnMu.RLock()
-	defer wsConnMu.RUnlock()
+	conn := wsConn
+	wsConnMu.RUnlock()
 
-	if wsConn == nil {
+	if conn == nil {
 		return fmt.Errorf("未连接到服务器")
 	}
 
@@ -330,7 +362,11 @@ func sendToServer(msg *protocol.Message) error {
 		return err
 	}
 
-	return wsConn.WriteMessage(websocket.TextMessage, data)
+	// WebSocket 写入需要加锁，防止并发写入
+	wsWriteMu.Lock()
+	defer wsWriteMu.Unlock()
+	
+	return conn.WriteMessage(websocket.TextMessage, data)
 }
 
 func heartbeat() {
@@ -368,9 +404,19 @@ func reconnect() {
 		reconnectMu.Unlock()
 	}()
 
+	// 获取端口映射配置
+	var mappings []protocol.PortMapping
+	if len(config.PortMappings) > 0 {
+		mappings = config.PortMappings
+	} else if config.LocalPort != 0 && config.RemotePort != 0 {
+		mappings = []protocol.PortMapping{
+			{LocalPort: config.LocalPort, RemotePort: config.RemotePort},
+		}
+	}
+
 	for {
 		log.Printf("尝试重新连接到服务器...")
-		if err := connectToServer(); err != nil {
+		if err := connectToServer(mappings); err != nil {
 			log.Printf("重连失败: %v, 5秒后重试...", err)
 			time.Sleep(5 * time.Second)
 			continue
@@ -379,4 +425,3 @@ func reconnect() {
 		break
 	}
 }
-

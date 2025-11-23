@@ -1,0 +1,30 @@
+# SimpleTunnel 客户端配置示例（多端口映射）
+
+# 服务器地址（公网服务器 IP 或域名）
+server_addr: "example.com"
+
+# 服务器 WebSocket 端口
+ws_port: 8080
+
+# 认证 Token（与服务端保持一致）
+token: "your-secret-token-here"
+
+# 多端口映射配置
+# 可以同时映射多个本地服务到不同的远程端口
+port_mappings:
+  # Web 应用 1
+  - local_port: 3000
+    remote_port: 8000
+  
+  # Web 应用 2
+  - local_port: 3001
+    remote_port: 8001
+  
+  # API 服务
+  - local_port: 4000
+    remote_port: 8002
+  
+  # 数据库管理界面
+  - local_port: 8080
+    remote_port: 8080
+

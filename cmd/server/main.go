@@ -33,9 +33,12 @@ var (
 	config        ServerConfig
 	clientConn    *websocket.Conn
 	clientConnMu  sync.RWMutex
+	wsWriteMu     sync.Mutex // WebSocket 写入锁，防止并发写入
 	tunnelConns   = make(map[string]net.Conn)
 	tunnelConnsMu sync.RWMutex
-	remotePort    int
+	portMappings  []protocol.PortMapping
+	listeners     = make(map[int]net.Listener) // 端口 -> 监听器
+	listenersMu   sync.RWMutex
 )
 
 func main() {
@@ -122,18 +125,44 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// 获取端口映射配置
+	var mappings []protocol.PortMapping
+	if len(msg.PortMappings) > 0 {
+		// 使用新的多端口映射格式
+		mappings = msg.PortMappings
+		log.Printf("客户端认证成功，端口映射配置:")
+		for _, m := range mappings {
+			log.Printf("  本地端口 %d -> 远程端口 %d", m.LocalPort, m.RemotePort)
+		}
+	} else if msg.LocalPort != 0 && msg.RemotePort != 0 {
+		// 兼容旧版本单端口映射
+		mappings = []protocol.PortMapping{
+			{LocalPort: msg.LocalPort, RemotePort: msg.RemotePort},
+		}
+		log.Printf("客户端认证成功（兼容模式），本地端口: %d, 远程端口: %d", msg.LocalPort, msg.RemotePort)
+	} else {
+		log.Printf("认证消息中缺少端口映射配置")
+		sendAuthResponse(conn, false, "缺少端口映射配置")
+		conn.Close()
+		return
+	}
+
 	// 认证成功
-	log.Printf("客户端认证成功，本地端口: %d, 远程端口: %d", msg.LocalPort, msg.RemotePort)
 	sendAuthResponse(conn, true, "认证成功")
 
-	// 保存客户端连接
+	// 保存客户端连接和端口映射
 	clientConnMu.Lock()
 	clientConn = conn
-	remotePort = msg.RemotePort
+	portMappings = mappings
 	clientConnMu.Unlock()
 
-	// 启动远程端口监听
-	go startRemoteListener(msg.RemotePort)
+	// 关闭旧的监听器
+	stopAllListeners()
+
+	// 启动所有端口的监听
+	for _, mapping := range mappings {
+		go startRemoteListener(mapping.RemotePort, mapping.LocalPort)
+	}
 
 	// 处理客户端消息
 	handleClientMessages(conn)
@@ -146,34 +175,68 @@ func sendAuthResponse(conn *websocket.Conn, success bool, message string) {
 		ErrorMsg: message,
 	}
 	data, _ := resp.Encode()
+	
+	// 认证响应也需要加锁（虽然这时只有一个 goroutine，但为了一致性）
+	wsWriteMu.Lock()
+	defer wsWriteMu.Unlock()
 	conn.WriteMessage(websocket.TextMessage, data)
 }
 
-func startRemoteListener(port int) {
-	addr := fmt.Sprintf(":%d", port)
+func stopAllListeners() {
+	listenersMu.Lock()
+	defer listenersMu.Unlock()
+
+	for port, listener := range listeners {
+		log.Printf("关闭远程端口监听: %d", port)
+		listener.Close()
+		delete(listeners, port)
+	}
+}
+
+func startRemoteListener(remotePort, localPort int) {
+	addr := fmt.Sprintf(":%d", remotePort)
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
-		log.Printf("监听远程端口 %d 失败: %v", port, err)
+		log.Printf("监听远程端口 %d 失败: %v", remotePort, err)
 		return
 	}
-	defer listener.Close()
 
-	log.Printf("远程端口监听: %s", addr)
+	listenersMu.Lock()
+	listeners[remotePort] = listener
+	listenersMu.Unlock()
+
+	defer func() {
+		listenersMu.Lock()
+		delete(listeners, remotePort)
+		listenersMu.Unlock()
+		listener.Close()
+	}()
+
+	log.Printf("远程端口监听: %s (映射到本地端口 %d)", addr, localPort)
 
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
-			log.Printf("接受连接失败: %v", err)
+			log.Printf("接受连接失败 [端口 %d]: %v", remotePort, err)
+			// 检查是否是因为监听器被关闭
+			listenersMu.RLock()
+			_, exists := listeners[remotePort]
+			listenersMu.RUnlock()
+			if !exists {
+				break // 监听器已被关闭，退出循环
+			}
 			continue
 		}
 
-		go handleRemoteConnection(conn)
+		go handleRemoteConnection(conn, localPort)
 	}
 }
 
-func handleRemoteConnection(remoteConn net.Conn) {
-	connID := fmt.Sprintf("%d-%s", time.Now().UnixNano(), remoteConn.RemoteAddr().String())
-	log.Printf("新的远程连接 [%s]: %s", connID, remoteConn.RemoteAddr())
+func handleRemoteConnection(remoteConn net.Conn, localPort int) {
+	connID := fmt.Sprintf("%d-%d-%s", localPort, time.Now().UnixNano(), remoteConn.RemoteAddr().String())
+	log.Printf("新的远程连接 [%s]: %s -> 本地端口 %d", connID, remoteConn.RemoteAddr(), localPort)
+
+	var totalBytes int64
 
 	// 保存连接
 	tunnelConnsMu.Lock()
@@ -185,7 +248,13 @@ func handleRemoteConnection(remoteConn net.Conn) {
 		delete(tunnelConns, connID)
 		tunnelConnsMu.Unlock()
 		remoteConn.Close()
-		log.Printf("远程连接关闭 [%s]", connID)
+		
+		// 显示传输统计
+		if totalBytes > 0 {
+			log.Printf("远程连接关闭 [%s], 已接收 %d 字节", connID, totalBytes)
+		} else {
+			log.Printf("远程连接关闭 [%s]", connID)
+		}
 	}()
 
 	// 从远程连接读取数据并转发给客户端
@@ -198,17 +267,21 @@ func handleRemoteConnection(remoteConn net.Conn) {
 			}
 			// 通知客户端关闭
 			sendToClient(&protocol.Message{
-				Type:   protocol.MsgTypeClose,
-				ConnID: connID,
+				Type:       protocol.MsgTypeClose,
+				ConnID:     connID,
+				TargetPort: localPort,
 			})
 			break
 		}
 
+		totalBytes += int64(n)
+
 		// 转发给客户端
 		msg := &protocol.Message{
-			Type:   protocol.MsgTypeData,
-			ConnID: connID,
-			Data:   buffer[:n],
+			Type:       protocol.MsgTypeData,
+			ConnID:     connID,
+			Data:       buffer[:n],
+			TargetPort: localPort,
 		}
 
 		if err := sendToClient(msg); err != nil {
@@ -220,9 +293,10 @@ func handleRemoteConnection(remoteConn net.Conn) {
 
 func sendToClient(msg *protocol.Message) error {
 	clientConnMu.RLock()
-	defer clientConnMu.RUnlock()
+	conn := clientConn
+	clientConnMu.RUnlock()
 
-	if clientConn == nil {
+	if conn == nil {
 		return fmt.Errorf("客户端未连接")
 	}
 
@@ -231,7 +305,11 @@ func sendToClient(msg *protocol.Message) error {
 		return err
 	}
 
-	return clientConn.WriteMessage(websocket.TextMessage, data)
+	// WebSocket 写入需要加锁，防止并发写入
+	wsWriteMu.Lock()
+	defer wsWriteMu.Unlock()
+	
+	return conn.WriteMessage(websocket.TextMessage, data)
 }
 
 func handleClientMessages(conn *websocket.Conn) {
@@ -241,6 +319,9 @@ func handleClientMessages(conn *websocket.Conn) {
 		clientConnMu.Unlock()
 		conn.Close()
 		log.Printf("客户端断开连接")
+
+		// 关闭所有监听器
+		stopAllListeners()
 	}()
 
 	for {
@@ -294,4 +375,3 @@ func handleClientMessages(conn *websocket.Conn) {
 		}
 	}
 }
-
