@@ -1,0 +1,8 @@
+# SimpleTunnel 服务端配置示例
+
+# WebSocket 监听端口
+ws_port: 8080
+
+# 认证 Token（与客户端保持一致）
+token: "your-secret-token-here"
+
