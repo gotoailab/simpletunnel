@@ -1,0 +1,32 @@
+# SimpleTunnel 客户端配置 - SSH 隧道示例
+
+# 服务器配置
+server_addr: "your-server.com"
+ws_port: 8080
+token: "your-secret-token-here"
+
+# 多端口映射配置（支持混合协议）
+port_mappings:
+  # SSH 服务映射
+  - local_port: 22
+    remote_port: 2222
+    service_type: "ssh"
+    description: "SSH 服务器"
+  
+  # Web 服务映射
+  - local_port: 80
+    remote_port: 8080
+    service_type: "http"
+    description: "Web 服务器"
+  
+  # 自定义 SSH 服务映射
+  - local_port: 2222
+    remote_port: 2223
+    service_type: "ssh"
+    description: "自定义 SSH 服务"
+  
+  # 通用 TCP 服务映射
+  - local_port: 3306
+    remote_port: 3306
+    service_type: "tcp"
+    description: "MySQL 数据库"

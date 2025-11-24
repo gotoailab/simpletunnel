@@ -1,0 +1,14 @@
+# SimpleTunnel 客户端配置 - 仅SSH服务示例
+
+# 服务器配置
+server_addr: "tunnel.example.com"
+ws_port: 8080
+token: "your-secret-token-here"
+
+# SSH 服务端口映射
+port_mappings:
+  # 映射本地SSH服务到远程端口2222
+  - local_port: 22
+    remote_port: 2222
+    service_type: "ssh"
+    description: "本地SSH服务器"

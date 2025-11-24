@@ -29,12 +29,20 @@ type ClientConfig struct {
 	PortMappings []protocol.PortMapping  `yaml:"port_mappings,omitempty"` // 新版本多端口映射
 }
 
+// LocalConnectionInfo 本地连接信息
+type LocalConnectionInfo struct {
+	Conn        net.Conn
+	ServiceType protocol.ServiceType
+	LocalPort   int
+	RemotePort  int
+}
+
 var (
 	config        ClientConfig
 	wsConn        *websocket.Conn
 	wsConnMu      sync.RWMutex
 	wsWriteMu     sync.Mutex // WebSocket 写入锁，防止并发写入
-	localConns    = make(map[string]net.Conn)
+	localConns    = make(map[string]*LocalConnectionInfo)
 	localConnsMu  sync.RWMutex
 	reconnecting  = false
 	reconnectMu   sync.Mutex
@@ -91,7 +99,7 @@ func main() {
 	} else if config.LocalPort != 0 && config.RemotePort != 0 {
 		// 兼容旧格式
 		mappings = []protocol.PortMapping{
-			{LocalPort: config.LocalPort, RemotePort: config.RemotePort},
+			{LocalPort: config.LocalPort, RemotePort: config.RemotePort, ServiceType: protocol.ServiceTypeHTTP},
 		}
 	} else {
 		log.Fatal("错误：必须指定端口映射（port_mappings 或 local_port/remote_port）")
@@ -101,7 +109,8 @@ func main() {
 	log.Printf("服务器地址: %s:%d", config.ServerAddr, config.WSPort)
 	log.Printf("端口映射配置:")
 	for _, m := range mappings {
-		log.Printf("  本地端口 %d -> 远程端口 %d", m.LocalPort, m.RemotePort)
+		serviceType := m.GetServiceType()
+		log.Printf("  本地端口 %d -> 远程端口 %d (%s) %s", m.LocalPort, m.RemotePort, serviceType, m.Description)
 	}
 
 	// 连接到服务器
@@ -230,11 +239,11 @@ func handleServerMessages(conn *websocket.Conn) {
 		case protocol.MsgTypeClose:
 			// 关闭本地连接
 			localConnsMu.RLock()
-			localConn, exists := localConns[msg.ConnID]
+			connInfo, exists := localConns[msg.ConnID]
 			localConnsMu.RUnlock()
 
 			if exists {
-				localConn.Close()
+				connInfo.Conn.Close()
 			}
 
 		case protocol.MsgTypePong:
@@ -246,7 +255,7 @@ func handleServerMessages(conn *websocket.Conn) {
 
 func handleDataFromServer(msg *protocol.Message) {
 	localConnsMu.RLock()
-	localConn, exists := localConns[msg.ConnID]
+	connInfo, exists := localConns[msg.ConnID]
 	localConnsMu.RUnlock()
 
 	// 如果连接不存在，创建新连接到本地服务
@@ -258,72 +267,110 @@ func handleDataFromServer(msg *protocol.Message) {
 			return
 		}
 
+		// 获取服务类型
+		serviceType := msg.ServiceType
+		if serviceType == "" {
+			serviceType = protocol.ServiceTypeHTTP // 默认为HTTP
+		}
+
 		addr := fmt.Sprintf("127.0.0.1:%d", localPort)
 		conn, err := net.Dial("tcp", addr)
 		if err != nil {
-			log.Printf("连接本地服务失败 [%s] %s: %v", msg.ConnID, addr, err)
+			log.Printf("连接本地服务失败 [%s] %s (%s): %v", msg.ConnID, addr, serviceType, err)
 			// 通知服务器关闭连接
 			sendToServer(&protocol.Message{
-				Type:       protocol.MsgTypeClose,
-				ConnID:     msg.ConnID,
-				TargetPort: localPort,
+				Type:        protocol.MsgTypeClose,
+				ConnID:      msg.ConnID,
+				TargetPort:  localPort,
+				ServiceType: serviceType,
 			})
 			return
 		}
 
-		log.Printf("新建本地连接 [%s]: %s", msg.ConnID, addr)
+		log.Printf("新建本地连接 [%s] (%s): %s", msg.ConnID, serviceType, addr)
+
+		// SSH 协议特殊处理：设置连接参数
+		if serviceType == protocol.ServiceTypeSSH {
+			if tcpConn, ok := conn.(*net.TCPConn); ok {
+				// 为SSH连接设置更长的超时时间和禁用Nagle算法
+				tcpConn.SetKeepAlive(true)
+				tcpConn.SetKeepAlivePeriod(30 * time.Second)
+				tcpConn.SetNoDelay(true)
+			}
+		}
+
+		// 保存连接信息
+		connInfo = &LocalConnectionInfo{
+			Conn:        conn,
+			ServiceType: serviceType,
+			LocalPort:   localPort,
+			RemotePort:  getRemotePortByLocal(localPort),
+		}
 
 		localConnsMu.Lock()
-		localConns[msg.ConnID] = conn
+		localConns[msg.ConnID] = connInfo
 		localConnsMu.Unlock()
 
 		// 启动读取本地服务响应的协程
-		go readFromLocalService(msg.ConnID, conn, localPort)
-
-		localConn = conn
+		go readFromLocalService(msg.ConnID, connInfo)
 	}
 
 	// 转发数据到本地服务
-	_, err := localConn.Write(msg.Data)
+	_, err := connInfo.Conn.Write(msg.Data)
 	if err != nil {
 		log.Printf("写入本地服务失败 [%s]: %v", msg.ConnID, err)
-		localConn.Close()
+		connInfo.Conn.Close()
 		
 		// 通知服务器关闭连接
 		sendToServer(&protocol.Message{
-			Type:   protocol.MsgTypeClose,
-			ConnID: msg.ConnID,
+			Type:        protocol.MsgTypeClose,
+			ConnID:      msg.ConnID,
+			ServiceType: connInfo.ServiceType,
 		})
 	}
 }
 
-func readFromLocalService(connID string, localConn net.Conn, localPort int) {
+func getRemotePortByLocal(localPort int) int {
+	for _, mapping := range config.PortMappings {
+		if mapping.LocalPort == localPort {
+			return mapping.RemotePort
+		}
+	}
+	// 兼容旧版本
+	if config.LocalPort == localPort {
+		return config.RemotePort
+	}
+	return 0
+}
+
+func readFromLocalService(connID string, connInfo *LocalConnectionInfo) {
 	var totalBytes int64
 	
 	defer func() {
 		localConnsMu.Lock()
 		delete(localConns, connID)
 		localConnsMu.Unlock()
-		localConn.Close()
+		connInfo.Conn.Close()
 		
 		// 显示传输统计
 		if totalBytes > 0 {
-			log.Printf("本地连接关闭 [%s], 已发送 %d 字节", connID, totalBytes)
+			log.Printf("本地连接关闭 [%s] (%s), 已发送 %d 字节", connID, connInfo.ServiceType, totalBytes)
 		} else {
-			log.Printf("本地连接关闭 [%s]", connID)
+			log.Printf("本地连接关闭 [%s] (%s)", connID, connInfo.ServiceType)
 		}
 		
 		// 通知服务器关闭连接
 		sendToServer(&protocol.Message{
-			Type:       protocol.MsgTypeClose,
-			ConnID:     connID,
-			TargetPort: localPort,
+			Type:        protocol.MsgTypeClose,
+			ConnID:      connID,
+			TargetPort:  connInfo.LocalPort,
+			ServiceType: connInfo.ServiceType,
 		})
 	}()
 
 	buffer := make([]byte, 32*1024)
 	for {
-		n, err := localConn.Read(buffer)
+		n, err := connInfo.Conn.Read(buffer)
 		if err != nil {
 			if err != io.EOF {
 				log.Printf("读取本地服务数据失败 [%s]: %v", connID, err)
@@ -335,10 +382,11 @@ func readFromLocalService(connID string, localConn net.Conn, localPort int) {
 
 		// 转发给服务器
 		msg := &protocol.Message{
-			Type:       protocol.MsgTypeData,
-			ConnID:     connID,
-			Data:       buffer[:n],
-			TargetPort: localPort,
+			Type:        protocol.MsgTypeData,
+			ConnID:      connID,
+			Data:        buffer[:n],
+			TargetPort:  connInfo.LocalPort,
+			ServiceType: connInfo.ServiceType,
 		}
 
 		if err := sendToServer(msg); err != nil {
@@ -410,7 +458,7 @@ func reconnect() {
 		mappings = config.PortMappings
 	} else if config.LocalPort != 0 && config.RemotePort != 0 {
 		mappings = []protocol.PortMapping{
-			{LocalPort: config.LocalPort, RemotePort: config.RemotePort},
+			{LocalPort: config.LocalPort, RemotePort: config.RemotePort, ServiceType: protocol.ServiceTypeHTTP},
 		}
 	}
 

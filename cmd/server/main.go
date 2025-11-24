@@ -23,6 +23,14 @@ type ServerConfig struct {
 	Token  string `yaml:"token"`
 }
 
+// ConnectionInfo 连接信息
+type ConnectionInfo struct {
+	Conn        net.Conn
+	ServiceType protocol.ServiceType
+	LocalPort   int
+	RemotePort  int
+}
+
 var (
 	upgrader = websocket.Upgrader{
 		CheckOrigin: func(r *http.Request) bool {
@@ -34,7 +42,7 @@ var (
 	clientConn    *websocket.Conn
 	clientConnMu  sync.RWMutex
 	wsWriteMu     sync.Mutex // WebSocket 写入锁，防止并发写入
-	tunnelConns   = make(map[string]net.Conn)
+	tunnelConns   = make(map[string]*ConnectionInfo)
 	tunnelConnsMu sync.RWMutex
 	portMappings  []protocol.PortMapping
 	listeners     = make(map[int]net.Listener) // 端口 -> 监听器
@@ -132,12 +140,13 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		mappings = msg.PortMappings
 		log.Printf("客户端认证成功，端口映射配置:")
 		for _, m := range mappings {
-			log.Printf("  本地端口 %d -> 远程端口 %d", m.LocalPort, m.RemotePort)
+			serviceType := m.GetServiceType()
+			log.Printf("  本地端口 %d -> 远程端口 %d (%s) %s", m.LocalPort, m.RemotePort, serviceType, m.Description)
 		}
 	} else if msg.LocalPort != 0 && msg.RemotePort != 0 {
 		// 兼容旧版本单端口映射
 		mappings = []protocol.PortMapping{
-			{LocalPort: msg.LocalPort, RemotePort: msg.RemotePort},
+			{LocalPort: msg.LocalPort, RemotePort: msg.RemotePort, ServiceType: protocol.ServiceTypeHTTP},
 		}
 		log.Printf("客户端认证成功（兼容模式），本地端口: %d, 远程端口: %d", msg.LocalPort, msg.RemotePort)
 	} else {
@@ -161,7 +170,7 @@ func handleWebSocket(w http.ResponseWriter, r *http.Request) {
 
 	// 启动所有端口的监听
 	for _, mapping := range mappings {
-		go startRemoteListener(mapping.RemotePort, mapping.LocalPort)
+		go startRemoteListener(mapping.RemotePort, mapping.LocalPort, mapping.GetServiceType())
 	}
 
 	// 处理客户端消息
@@ -193,7 +202,7 @@ func stopAllListeners() {
 	}
 }
 
-func startRemoteListener(remotePort, localPort int) {
+func startRemoteListener(remotePort, localPort int, serviceType protocol.ServiceType) {
 	addr := fmt.Sprintf(":%d", remotePort)
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -212,7 +221,8 @@ func startRemoteListener(remotePort, localPort int) {
 		listener.Close()
 	}()
 
-	log.Printf("远程端口监听: %s (映射到本地端口 %d)", addr, localPort)
+	serviceTypeStr := string(serviceType)
+	log.Printf("远程端口监听: %s (%s) (映射到本地端口 %d)", addr, serviceTypeStr, localPort)
 
 	for {
 		conn, err := listener.Accept()
@@ -228,19 +238,26 @@ func startRemoteListener(remotePort, localPort int) {
 			continue
 		}
 
-		go handleRemoteConnection(conn, localPort)
+		go handleRemoteConnection(conn, localPort, serviceType)
 	}
 }
 
-func handleRemoteConnection(remoteConn net.Conn, localPort int) {
+func handleRemoteConnection(remoteConn net.Conn, localPort int, serviceType protocol.ServiceType) {
 	connID := fmt.Sprintf("%d-%d-%s", localPort, time.Now().UnixNano(), remoteConn.RemoteAddr().String())
-	log.Printf("新的远程连接 [%s]: %s -> 本地端口 %d", connID, remoteConn.RemoteAddr(), localPort)
+	log.Printf("新的远程连接 [%s] (%s): %s -> 本地端口 %d", connID, serviceType, remoteConn.RemoteAddr(), localPort)
 
 	var totalBytes int64
 
-	// 保存连接
+	// 保存连接信息
+	connInfo := &ConnectionInfo{
+		Conn:        remoteConn,
+		ServiceType: serviceType,
+		LocalPort:   localPort,
+		RemotePort:  getRemotePortByLocal(localPort),
+	}
+
 	tunnelConnsMu.Lock()
-	tunnelConns[connID] = remoteConn
+	tunnelConns[connID] = connInfo
 	tunnelConnsMu.Unlock()
 
 	defer func() {
@@ -251,11 +268,21 @@ func handleRemoteConnection(remoteConn net.Conn, localPort int) {
 		
 		// 显示传输统计
 		if totalBytes > 0 {
-			log.Printf("远程连接关闭 [%s], 已接收 %d 字节", connID, totalBytes)
+			log.Printf("远程连接关闭 [%s] (%s), 已接收 %d 字节", connID, serviceType, totalBytes)
 		} else {
-			log.Printf("远程连接关闭 [%s]", connID)
+			log.Printf("远程连接关闭 [%s] (%s)", connID, serviceType)
 		}
 	}()
+
+	// SSH 协议特殊处理：设置连接参数
+	if serviceType == protocol.ServiceTypeSSH {
+		if tcpConn, ok := remoteConn.(*net.TCPConn); ok {
+			// 为SSH连接设置更长的超时时间和禁用Nagle算法
+			tcpConn.SetKeepAlive(true)
+			tcpConn.SetKeepAlivePeriod(30 * time.Second)
+			tcpConn.SetNoDelay(true)
+		}
+	}
 
 	// 从远程连接读取数据并转发给客户端
 	buffer := make([]byte, 32*1024)
@@ -267,9 +294,10 @@ func handleRemoteConnection(remoteConn net.Conn, localPort int) {
 			}
 			// 通知客户端关闭
 			sendToClient(&protocol.Message{
-				Type:       protocol.MsgTypeClose,
-				ConnID:     connID,
-				TargetPort: localPort,
+				Type:        protocol.MsgTypeClose,
+				ConnID:      connID,
+				TargetPort:  localPort,
+				ServiceType: serviceType,
 			})
 			break
 		}
@@ -278,10 +306,11 @@ func handleRemoteConnection(remoteConn net.Conn, localPort int) {
 
 		// 转发给客户端
 		msg := &protocol.Message{
-			Type:       protocol.MsgTypeData,
-			ConnID:     connID,
-			Data:       buffer[:n],
-			TargetPort: localPort,
+			Type:        protocol.MsgTypeData,
+			ConnID:      connID,
+			Data:        buffer[:n],
+			TargetPort:  localPort,
+			ServiceType: serviceType,
 		}
 
 		if err := sendToClient(msg); err != nil {
@@ -289,6 +318,15 @@ func handleRemoteConnection(remoteConn net.Conn, localPort int) {
 			break
 		}
 	}
+}
+
+func getRemotePortByLocal(localPort int) int {
+	for _, mapping := range portMappings {
+		if mapping.LocalPort == localPort {
+			return mapping.RemotePort
+		}
+	}
+	return 0
 }
 
 func sendToClient(msg *protocol.Message) error {
@@ -343,7 +381,7 @@ func handleClientMessages(conn *websocket.Conn) {
 		case protocol.MsgTypeData:
 			// 转发数据到远程连接
 			tunnelConnsMu.RLock()
-			tunnelConn, exists := tunnelConns[msg.ConnID]
+			connInfo, exists := tunnelConns[msg.ConnID]
 			tunnelConnsMu.RUnlock()
 
 			if !exists {
@@ -351,20 +389,20 @@ func handleClientMessages(conn *websocket.Conn) {
 				continue
 			}
 
-			_, err := tunnelConn.Write(msg.Data)
+			_, err := connInfo.Conn.Write(msg.Data)
 			if err != nil {
 				log.Printf("写入远程连接失败 [%s]: %v", msg.ConnID, err)
-				tunnelConn.Close()
+				connInfo.Conn.Close()
 			}
 
 		case protocol.MsgTypeClose:
 			// 关闭远程连接
 			tunnelConnsMu.RLock()
-			tunnelConn, exists := tunnelConns[msg.ConnID]
+			connInfo, exists := tunnelConns[msg.ConnID]
 			tunnelConnsMu.RUnlock()
 
 			if exists {
-				tunnelConn.Close()
+				connInfo.Conn.Close()
 			}
 
 		case protocol.MsgTypePing:
